@@ -38,9 +38,22 @@ final class StreamServer {
     private var viewers: [ObjectIdentifier: Viewer] = [:]
     private var webDirectory = URL(fileURLWithPath: ".")
     private var status = "off"
+    private var settings: [String: String] = [:]
+
+    /// Fingerprint of the viewer page this copy of SideTab serves. Open pages
+    /// with a different one reload themselves, so the tablet never runs stale code.
+    private var pageVersion = "0"
 
     func start(port: UInt16, webDirectory: URL) throws {
         self.webDirectory = webDirectory
+        if let page = try? Data(contentsOf: webDirectory.appendingPathComponent("index.html")) {
+            var hash: UInt64 = 0xcbf2_9ce4_8422_2325         // FNV-1a
+            for byte in page {
+                hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
+            }
+            pageVersion = String(hash, radix: 36)
+        }
+        settings["page"] = pageVersion
         guard let httpPort = NWEndpoint.Port(rawValue: port),
               let webSocketPort = NWEndpoint.Port(rawValue: port + 1)
         else { throw ServerError.badPort }
@@ -93,6 +106,17 @@ final class StreamServer {
         }
     }
 
+    /// A setting for the viewer, sent as "key=value" now and to every viewer that joins later.
+    func setSetting(_ key: String, _ value: String) {
+        queue.async { [weak self] in
+            guard let self, self.settings[key] != value else { return }
+            self.settings[key] = value
+            for viewer in self.viewers.values {
+                self.send(text: "\(key)=\(value)", to: viewer)
+            }
+        }
+    }
+
     // MARK: Viewer page
 
     private func serveHTTP(_ connection: NWConnection) {
@@ -111,8 +135,9 @@ final class StreamServer {
             var contentType = "text/html; charset=utf-8"
             var body = Data()
             if path == "/" || path == "/index.html" {
-                if let page = try? Data(contentsOf: self.webDirectory.appendingPathComponent("index.html")) {
-                    body = page
+                if let page = try? Data(contentsOf: self.webDirectory.appendingPathComponent("index.html")),
+                   let html = String(data: page, encoding: .utf8) {
+                    body = Data(html.replacingOccurrences(of: "__PAGE_VERSION__", with: self.pageVersion).utf8)
                 } else {
                     status = "500 Internal Server Error"
                     contentType = "text/plain; charset=utf-8"
@@ -149,6 +174,9 @@ final class StreamServer {
                 self.viewers[id] = viewer
                 Log.info("Viewer connected (\(self.viewers.count) watching)")
                 self.send(text: self.status, to: viewer)
+                for (key, value) in self.settings {
+                    self.send(text: "\(key)=\(value)", to: viewer)
+                }
                 self.onViewerCountChanged?(self.viewers.count)
                 self.onKeyframeNeeded?()
                 self.receive(from: viewer)

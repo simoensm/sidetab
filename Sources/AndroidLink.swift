@@ -29,12 +29,11 @@ final class AndroidLink {
     var onStateChange: ((State) -> Void)?
     var onBatteryChange: ((Battery?) -> Void)?
 
-    /// When on, SideTab makes the tablet take power from the Mac. Galaxy tablets
-    /// otherwise often act as the power source and end up charging the Mac.
-    private var chargeTablet = true
     private var battery: Battery?
     private var pollCount = 0
     private var lastChargeAttempt = Date.distantPast
+    /// The tablet's own brightness settings, saved while SideTab controls them.
+    private var savedBrightness: (mode: String, level: String)?
 
     private let queue = DispatchQueue(label: "sidetab.adb")
     private var timer: DispatchSourceTimer?
@@ -53,19 +52,40 @@ final class AndroidLink {
         self.timer = timer
     }
 
-    func setChargeTablet(_ on: Bool) {
+    /// Sets the tablet's screen brightness (0...1, as on the Mac). The first call
+    /// saves the tablet's own setting and turns off its auto-brightness.
+    func setBrightness(_ level: Double) {
         queue.async { [weak self] in
-            guard let self else { return }
-            self.chargeTablet = on
-            self.lastChargeAttempt = .distantPast
-            if self.state.isReady, let adb = self.adb {
-                self.applyPowerRole(adb)
-                // Re-read the battery once the switch has settled, so the menu updates.
-                self.queue.asyncAfter(deadline: .now() + 3) { [weak self] in
-                    guard let self, self.state.isReady, let adb = self.adb else { return }
-                    self.checkPower(adb)
-                }
+            guard let self, self.state.isReady, let adb = self.adb else { return }
+            if self.savedBrightness == nil {
+                let mode = AndroidLink.run(adb, ["shell", "settings", "get", "system", "screen_brightness_mode"])
+                    .output.trimmingCharacters(in: .whitespacesAndNewlines)
+                let value = AndroidLink.run(adb, ["shell", "settings", "get", "system", "screen_brightness"])
+                    .output.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.savedBrightness = (mode, value)
+                _ = AndroidLink.run(adb, ["shell", "settings", "put", "system", "screen_brightness_mode", "0"])
+                Log.info("Brightness: matching the Mac (tablet was mode \(mode), level \(value))")
             }
+            // Android's brightness value (0-255) is roughly linear light; the Mac's
+            // slider is perceptual, so square it to make the two look alike.
+            let android = Int((pow(level, 2) * 255).rounded())
+            _ = AndroidLink.run(adb, ["shell", "settings", "put", "system", "screen_brightness", String(max(3, min(255, android)))])
+        }
+    }
+
+    /// Gives the tablet back its own brightness and auto-brightness.
+    func restoreBrightness() {
+        queue.async { [weak self] in
+            guard let self, let saved = self.savedBrightness else { return }
+            self.savedBrightness = nil
+            guard self.state.isReady, let adb = self.adb else { return }
+            if Int(saved.level) != nil {
+                _ = AndroidLink.run(adb, ["shell", "settings", "put", "system", "screen_brightness", saved.level])
+            }
+            if saved.mode == "0" || saved.mode == "1" {
+                _ = AndroidLink.run(adb, ["shell", "settings", "put", "system", "screen_brightness_mode", saved.mode])
+            }
+            Log.info("Brightness: restored the tablet's own setting")
         }
     }
 
@@ -125,6 +145,9 @@ final class AndroidLink {
     private func set(_ newState: State) {
         guard newState != state else { return }
         state = newState
+        if !newState.isReady {
+            savedBrightness = nil
+        }
         if !newState.isReady && battery != nil {
             battery = nil
             onBatteryChange?(nil)
@@ -141,8 +164,8 @@ final class AndroidLink {
             battery = current
             onBatteryChange?(current)
         }
-        // Re-apply the chosen direction if the tablet has drifted back.
-        guard let current, current.isPowered != chargeTablet,
+        // Switch again if the tablet has gone back to powering the Mac.
+        guard let current, !current.isPowered,
               Date().timeIntervalSince(lastChargeAttempt) > 30
         else { return }
         applyPowerRole(adb)
@@ -166,22 +189,24 @@ final class AndroidLink {
         return Battery(level: level, isCharging: status == 2, isFull: status == 5, isPowered: powered)
     }
 
-    /// Sets which way power flows over the cable, keeping the tablet the data
-    /// device so adb and the display keep working. USB-C has no "neither" mode:
-    /// "sink" charges the tablet from the Mac, "source" has the tablet power the Mac.
+    /// Makes the tablet take power from the Mac ("sink") and never supply it.
+    /// Galaxy tablets otherwise often act as the power source and end up charging
+    /// the Mac from their own battery. USB-C has no neutral mode, so sink is the
+    /// only way to stop that; the tablet's battery protection (e.g. stop at 80%)
+    /// still decides how full it charges. The tablet stays the data device, so
+    /// adb and the display keep working.
     private func applyPowerRole(_ adb: String) {
         lastChargeAttempt = Date()
-        let wanted = chargeTablet ? "sink" : "source"
         let usb = AndroidLink.run(adb, ["shell", "dumpsys", "usb"]).output
         guard let portID = AndroidLink.firstMatch(#"\bid=(\S+)"#, in: usb) else {
-            Log.info("Charging: couldn't find the tablet's USB port")
+            Log.info("Power: couldn't find the tablet's USB port")
             return
         }
-        if AndroidLink.firstMatch(#"power_role=(\w+)"#, in: usb) == wanted { return }
-        let result = AndroidLink.run(adb, ["shell", "dumpsys", "usb", "set-port-roles", portID, wanted, "device"])
+        if AndroidLink.firstMatch(#"power_role=(\w+)"#, in: usb) == "sink" { return }
+        let result = AndroidLink.run(adb, ["shell", "dumpsys", "usb", "set-port-roles", portID, "sink", "device"])
         Log.info(result.status == 0
-            ? "Charging: tablet port set to \(wanted) (\(chargeTablet ? "charging from the Mac" : "not charging"))"
-            : "Charging: the tablet refused to switch power role: \(result.output)")
+            ? "Power: the tablet was powering the Mac; switched it to take power instead (\(portID))"
+            : "Power: the tablet refused to switch power role: \(result.output)")
     }
 
     private static func firstMatch(_ pattern: String, in text: String) -> String? {

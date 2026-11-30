@@ -60,22 +60,37 @@ struct MenuView: View {
                 Spacer()
             }
             HStack {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Charge Tablet")
-                    if !model.chargeTablet {
-                        Text("The tablet powers the Mac instead")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                Text("Touch Input")
                 Spacer()
-                Toggle("Charge Tablet", isOn: $model.chargeTablet)
+                Toggle("Touch Input", isOn: $model.touchInput)
                     .toggleStyle(.switch)
                     .labelsHidden()
                     .controlSize(.mini)
             }
             .padding(.horizontal, 14)
-            .frame(minHeight: 26)
+            .frame(height: 26)
+            if model.touchInput && !model.accessibilityTrusted {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("To use touch, allow SideTab in Privacy & Security > Accessibility.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Open Settings…", action: model.openAccessibilitySettings)
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 4)
+            }
+            HStack {
+                Text("Match Mac Brightness")
+                Spacer()
+                Toggle("Match Mac Brightness", isOn: $model.syncBrightness)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .controlSize(.mini)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 26)
             HStack {
                 Text("Open at Login")
                 Spacer()

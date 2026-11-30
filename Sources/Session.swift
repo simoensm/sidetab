@@ -40,6 +40,7 @@ final class Session {
     // after every change a few repeats of the last picture push it through.
     private var repeatTimer: DispatchSourceTimer?
     private var repeatsLeft = 0
+    private var flushToken = 0
     private var lastEncode = DispatchTime.now()
 
     var displayID: CGDirectDisplayID? { display?.displayID }
@@ -242,6 +243,16 @@ final class Session {
         // moving on screen still gets an image straight away.
         lastFrame = pixelBuffer
         encode(pixelBuffer)
+
+        // Android decoders hand a frame over only once the next one arrives.
+        // A "nothing changed" frame (a few hundred bytes) sent right behind each
+        // real one gets it on screen about one frame sooner.
+        flushToken &+= 1
+        let token = flushToken
+        pipeline.asyncAfter(deadline: .now() + .milliseconds(2)) { [weak self] in
+            guard let self, self.flushToken == token, let frame = self.lastFrame else { return }
+            self.encode(frame)
+        }
     }
 
     private func encode(_ pixelBuffer: CVPixelBuffer) {

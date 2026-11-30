@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import ScreenCaptureKit
 import ServiceManagement
@@ -45,13 +46,27 @@ final class AppModel: ObservableObject {
         }
     }
 
-    @Published var chargeTablet: Bool {
+    @Published var touchInput: Bool {
         didSet {
-            AppModel.defaults.set(chargeTablet, forKey: "chargeTablet")
-            link.setChargeTablet(chargeTablet)
+            AppModel.defaults.set(touchInput, forKey: "touchInput")
+            injector.reset()
+            if touchInput { requestAccessibilityIfNeeded() }
         }
     }
 
+    @Published var syncBrightness: Bool {
+        didSet {
+            AppModel.defaults.set(syncBrightness, forKey: "syncBrightness")
+            lastBrightness = nil
+            if syncBrightness {
+                syncBrightnessNow()
+            } else {
+                link.restoreBrightness()
+            }
+        }
+    }
+
+    @Published private(set) var accessibilityTrusted = AXIsProcessTrusted()
     @Published private(set) var battery: AndroidLink.Battery?
     @Published private(set) var tablet = AndroidLink.State.searching
     @Published private(set) var viewerCount = 0
@@ -61,6 +76,13 @@ final class AppModel: ObservableObject {
 
     private let server = StreamServer()
     private let link = AndroidLink()
+    private let injector = InputInjector()
+    private var askedForAccessibility = false
+    private var trustTimer: Timer?
+    private var brightnessTimer: Timer?
+    private var inputCounts: [String: Int] = [:]
+    private var inputStatsTimer: Timer?
+    private var lastBrightness: Double?
     private var session: Session?
     private var transitioning = false
     private var pendingStop: DispatchWorkItem?
@@ -70,6 +92,10 @@ final class AppModel: ObservableObject {
     /// because adding it makes macOS report changes that mislead the lookup.
     private var macGeometry: DisplayGeometry?
     private var screenObserver: NSObjectProtocol?
+    private var wakeObservers: [NSObjectProtocol] = []
+    private var retryCount = 0
+    private var holdUntil: Date?
+    private var lastWakeRefresh = Date.distantPast
 
     init() {
         let logs = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
@@ -78,7 +104,8 @@ final class AppModel: ObservableObject {
 
         isEnabled = AppModel.defaults.object(forKey: "enabled") as? Bool ?? true
         resolution = ResolutionChoice(rawValue: AppModel.defaults.string(forKey: "resolution") ?? "") ?? .sameAsMac
-        chargeTablet = AppModel.defaults.object(forKey: "chargeTablet") as? Bool ?? true
+        touchInput = AppModel.defaults.object(forKey: "touchInput") as? Bool ?? true
+        syncBrightness = AppModel.defaults.bool(forKey: "syncBrightness")
         frameRate = FrameRate(rawValue: AppModel.defaults.integer(forKey: "frameRate")) ?? .sixty
         quality = VideoQuality(rawValue: AppModel.defaults.string(forKey: "quality") ?? "") ?? .high
         let width = AppModel.defaults.double(forKey: "tabletWidth")
@@ -147,6 +174,40 @@ final class AppModel: ObservableObject {
     func openViewerOnTablet() {
         lastViewerOpen = Date()
         link.openViewer()
+    }
+
+    var canReadMacBrightness: Bool { MacBrightness.current() != nil }
+
+    private func syncBrightnessNow() {
+        guard syncBrightness, tablet.isReady, let level = MacBrightness.current() else { return }
+        if let last = lastBrightness, abs(last - level) < 0.01 { return }
+        lastBrightness = level
+        link.setBrightness(level)
+    }
+
+    func openAccessibilitySettings() {
+        open("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+    }
+
+    /// macOS only lets an app move the pointer and click once it is allowed in
+    /// Privacy & Security > Accessibility. Ask once, then watch for the answer.
+    private func requestAccessibilityIfNeeded() {
+        accessibilityTrusted = AXIsProcessTrusted()
+        guard !accessibilityTrusted else { return }
+        if !askedForAccessibility {
+            askedForAccessibility = true
+            let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            _ = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+        }
+        guard trustTimer == nil else { return }
+        trustTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            self.accessibilityTrusted = AXIsProcessTrusted()
+            if self.accessibilityTrusted || !self.touchInput {
+                timer.invalidate()
+                self.trustTimer = nil
+            }
+        }
     }
 
     func setLaunchAtLogin(_ on: Bool) {
@@ -223,7 +284,6 @@ final class AppModel: ObservableObject {
                 self?.battery = battery
             }
         }
-        link.setChargeTablet(chargeTablet)
         link.start(port: AppModel.port)
 
         // "Same as Mac" follows the Mac's screen when its resolution changes.
@@ -234,8 +294,39 @@ final class AppModel: ObservableObject {
             self?.update()
         }
 
+        // Rebuild the display after sleep and when the Mac is unlocked.
+        let workspace = NSWorkspace.shared.notificationCenter
+        for (name, reason) in [(NSWorkspace.didWakeNotification, "woke up"),
+                               (NSWorkspace.screensDidWakeNotification, "screens woke up"),
+                               (NSWorkspace.sessionDidBecomeActiveNotification, "session became active")] {
+            wakeObservers.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.macWoke(reason)
+            })
+        }
+        wakeObservers.append(DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.macWoke("was unlocked")
+        })
+
+        // Log how many touch events arrive, to tune smoothness.
+        inputStatsTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            guard let self, !self.inputCounts.isEmpty else { return }
+            let summary = self.inputCounts.sorted { $0.key < $1.key }
+                .map { "\($0.key) \(String(format: "%.0f", Double($0.value) / 5))/s" }
+                .joined(separator: ", ")
+            Log.info("Input: \(summary)")
+            self.inputCounts.removeAll()
+        }
+
+        // Follow the Mac's brightness about once a second.
+        brightnessTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.syncBrightnessNow()
+        }
+
         DispatchQueue.main.async {
             self.update()
+            if self.touchInput { self.requestAccessibilityIfNeeded() }
         }
     }
 
@@ -243,6 +334,7 @@ final class AppModel: ObservableObject {
 
     private var wantsDisplay: Bool {
         isEnabled && problem == nil && (tablet.isReady || viewerCount > 0)
+            && (holdUntil.map { Date() >= $0 } ?? true)
     }
 
     /// Brings the display in line with the current state. Safe to call any time.
@@ -308,6 +400,8 @@ final class AppModel: ObservableObject {
                     return
                 }
                 self.activeGeometry = geometry
+                self.retryCount = 0
+                self.holdUntil = nil
                 self.openViewerSoon()
                 self.update()
             })
@@ -315,6 +409,7 @@ final class AppModel: ObservableObject {
 
     private func stopSession() {
         guard let session else { return }
+        injector.reset()
         Log.info("Removing display")
         self.session = nil
         activeGeometry = nil
@@ -328,19 +423,46 @@ final class AppModel: ObservableObject {
 
     private func fail(_ failure: Session.Failure) {
         Log.info("Display problem: \(failure.localizedDescription)")
-        if case .capture(let error) = failure, (error as NSError).code == SCStreamError.Code.userStopped.rawValue {
-            // Stopped from macOS's screen-recording indicator: start over cleanly.
-            transitioning = false
+        transitioning = false
+        if case .capture = failure, !CGPreflightScreenCaptureAccess() {
+            problem = .screenRecording   // needs the person; don't retry
             stopSession()
             return
         }
-        if case .capture = failure, !CGPreflightScreenCaptureAccess() {
-            problem = .screenRecording
-        } else {
-            problem = .message(failure.localizedDescription)
+        // Anything else is usually temporary: the Mac went to sleep or locked, or
+        // macOS rearranged its displays. Rebuild the display after a short pause,
+        // waiting longer each time, and only give up after several tries.
+        retryCount += 1
+        guard retryCount <= 6 else {
+            problem = .message("The display keeps stopping. Switch SideTab off and on to try again.")
+            stopSession()
+            return
         }
-        transitioning = false
+        let delay = min(30, pow(2, Double(retryCount - 1)))   // 1, 2, 4, 8, 16, 30 s
+        Log.info("Trying again in \(Int(delay)) s")
+        holdUntil = Date().addingTimeInterval(delay)
         stopSession()
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.1) { [weak self] in
+            self?.update()
+        }
+    }
+
+    /// The Mac woke from sleep or was unlocked. The old display usually no longer
+    /// captures, so rebuild it straight away instead of leaving the tablet frozen.
+    private func macWoke(_ reason: String) {
+        guard Date().timeIntervalSince(lastWakeRefresh) > 3 else { return }   // several notices per wake
+        lastWakeRefresh = Date()
+        Log.info("Mac \(reason): refreshing the display")
+        if case .message = problem { problem = nil }
+        retryCount = 0
+        // Give the window server a moment to bring the screens back first.
+        holdUntil = Date().addingTimeInterval(1.5)
+        if session != nil && !transitioning {
+            stopSession()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+            self?.update()
+        }
     }
 
     // MARK: Tablet
@@ -348,6 +470,7 @@ final class AppModel: ObservableObject {
     private func tabletChanged(_ state: AndroidLink.State) {
         let wasReady = tablet.isReady
         tablet = state
+        if state.isReady != wasReady { lastBrightness = nil }
         if state.isReady && !wasReady {
             openViewerSoon()
         }
@@ -367,6 +490,23 @@ final class AppModel: ObservableObject {
 
     /// The viewer reports the tablet's screen size so the other resolutions fit it exactly.
     private func handleViewerMessage(_ text: String) {
+        if text.hasPrefix("{\"type\":\"debug\"") {
+            Log.info("Tablet input: \(text)")
+            return
+        }
+        if text.hasPrefix("{\"type\":\"input\"") {
+            guard touchInput, activeGeometry != nil, let displayID = session?.displayID else { return }
+            guard accessibilityTrusted else {
+                requestAccessibilityIfNeeded()
+                return
+            }
+            if let data = text.data(using: .utf8),
+               let message = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                injector.handle(message, displayID: displayID)
+                inputCounts[message["e"] as? String ?? "?", default: 0] += 1
+            }
+            return
+        }
         if text.hasPrefix("{\"type\":\"stats\"") {
             Log.info("Tablet: \(text)")
             return

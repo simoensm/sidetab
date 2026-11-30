@@ -137,160 +137,70 @@
 
 <div id="hud" hidden></div>
 
-<script>
-(() => {
+<script type="text/worker" id="video-worker">
+  // Runs on a background thread: receives the video over the WebSocket, decodes
+  // it and draws it, so the page's main thread stays free for touch input.
   'use strict';
 
-  const canvas = document.getElementById('screen');
-  const context = canvas.getContext('2d', { alpha: false });
-  const panel = document.getElementById('panel');
-  const statusText = document.getElementById('status');
-  const spinner = document.getElementById('spinner');
-  const startButton = document.getElementById('start');
-  const hint = document.getElementById('hint');
-  const hud = document.getElementById('hud');
-
-  // The Mac serves this page on one port and the video on the next one up.
-  const videoURL = `ws://${location.hostname}:${Number(location.port || 80) + 1}/`;
+  let canvas = null;
+  let context = null;
+  let url = '';
+  let hello = null;
+  let showHud = false;
 
   let socket = null;
   let decoder = null;
   let decoderSignature = null;
   let waitingForKeyframe = true;
-  let streaming = false;      // a picture is on screen
-  let started = false;        // the person tapped "Use as Display"
   let macIsOn = true;
-  let wakeLock = null;
+  let announced = false;        // main thread knows the picture size
   let lastKeyframeRequest = 0;
-  let framesDrawn = 0;
-  let bytesReceived = 0;
-
-  function refreshPanel(message, busy) {
-    if (message !== undefined) statusText.textContent = message;
-    spinner.hidden = !busy || streaming;
-    startButton.hidden = !streaming || started;
-    hint.hidden = !streaming || started;
-    panel.classList.toggle('over-picture', streaming);
-    panel.classList.toggle('hidden', streaming && started);
-  }
-
-  if (!('VideoDecoder' in window)) {
-    refreshPanel(window.isSecureContext
-      ? 'This browser can’t decode video. Open this page in Chrome.'
-      : 'Open this page as http://localhost through the USB cable.', false);
-    return;
-  }
-
-  // ---- Decoding -----------------------------------------------------------
-
-  // Finds the SPS in a keyframe. It gives the codec string the decoder wants
-  // ("avc1.640033") and, compared as a whole, shows when the picture size changed.
-  function readSPS(bytes) {
-    const limit = Math.min(bytes.length - 7, 512);
-    for (let i = 0; i < limit; i++) {
-      if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 1 && (bytes[i + 3] & 0x1f) === 7) {
-        let end = i + 4;
-        while (end + 2 < bytes.length && !(bytes[end] === 0 && bytes[end + 1] === 0 && (bytes[end + 2] === 1 || bytes[end + 2] === 0))) end++;
-        const hex = value => value.toString(16).padStart(2, '0');
-        const sps = bytes.subarray(i + 4, end);
-        return {
-          codec: 'avc1.' + hex(bytes[i + 4]) + hex(bytes[i + 5]) + hex(bytes[i + 6]),
-          signature: Array.from(sps, hex).join(''),
-        };
-      }
-    }
-    return null;
-  }
-
   let pendingFrame = null;
   let drawScheduled = false;
-  const stats = { received: 0, decoded: 0, drawn: 0, skipped: 0, dropped: 0, decodeMs: 0, maxGapMs: 0 };
-  let lastArrival = 0;
-
-  function drawPending() {
-    drawScheduled = false;
-    const frame = pendingFrame;
-    pendingFrame = null;
-    if (!frame) return;
-    if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-      canvas.width = frame.displayWidth;
-      canvas.height = frame.displayHeight;
-    }
-    context.drawImage(frame, 0, 0);
-    frame.close();
-    framesDrawn++;
-    stats.drawn++;
-  }
-
-  // Every 2 s, tell the Mac how playback is going (it goes into SideTab's log).
-  setInterval(() => {
-    if (socket && socket.readyState === WebSocket.OPEN && stats.received > 0) {
-      socket.send(JSON.stringify({
-        type: 'stats',
-        recvFps: Math.round(stats.received / 2),
-        drawnFps: Math.round(stats.drawn / 2),
-        skipped: stats.skipped,
-        dropped: stats.dropped,
-        decodeMs: stats.decoded ? Math.round(stats.decodeMs / stats.decoded) : 0,
-        maxGapMs: Math.round(stats.maxGapMs),
-        queue: decoder ? decoder.decodeQueueSize : 0,
-        refresh: Math.round(refreshRate),
-      }));
-    }
-    for (const key in stats) stats[key] = 0;
-  }, 2000);
-
-  // Measure the tablet's screen refresh rate.
   let refreshRate = 60;
-  (() => {
-    let count = 0, first = 0;
-    const tick = now => {
-      if (!first) first = now;
-      if (++count < 60) requestAnimationFrame(tick);
-      else refreshRate = 1000 * (count - 1) / (now - first);
-    };
-    requestAnimationFrame(tick);
-  })();
+  let lastArrival = 0;
+  const stats = { received: 0, decoded: 0, drawn: 0, skipped: 0, dropped: 0, decodeMs: 0, maxGapMs: 0, bytes: 0 };
 
-  function closeDecoder() {
-    if (pendingFrame) { pendingFrame.close(); pendingFrame = null; }
-    if (decoder && decoder.state !== 'closed') {
-      try { decoder.close(); } catch (error) { /* already gone */ }
+  const nextFrame = typeof requestAnimationFrame === 'function'
+    ? callback => requestAnimationFrame(callback)
+    : callback => setTimeout(() => callback(performance.now()), 0);
+
+  self.onmessage = ({ data: message }) => {
+    if (message.kind === 'start') {
+      canvas = message.canvas;
+      context = canvas.getContext('2d', { alpha: false });
+      url = message.url;
+      hello = message.hello;
+      showHud = message.stats;
+      measureRefreshRate();
+      setInterval(reportStats, 2000);
+      connect();
+    } else if (message.kind === 'send') {
+      if (socket && socket.readyState === WebSocket.OPEN) socket.send(message.data);
+    } else if (message.kind === 'keyframe') {
+      waitingForKeyframe = true;
+      requestKeyframe();
     }
-    decoder = null;
-    decoderSignature = null;
-    waitingForKeyframe = true;
-  }
+  };
 
-  function openDecoder(sps) {
-    closeDecoder();
-    const created = new VideoDecoder({
-      output: frame => {
-        if (created !== decoder) { frame.close(); return; }
-        stats.decoded++;
-        stats.decodeMs += performance.now() - frame.timestamp / 1000;
-        // Draw on the next screen refresh. If a newer frame arrives first,
-        // the older one is skipped rather than drawn late.
-        if (pendingFrame) { pendingFrame.close(); stats.skipped++; }
-        pendingFrame = frame;
-        if (!drawScheduled) { drawScheduled = true; requestAnimationFrame(drawPending); }
-        if (!streaming) {
-          streaming = true;
-          refreshPanel('Your Mac is ready.', false);
-        }
-      },
-      error: error => {
-        if (created !== decoder) return;
-        console.error(error);
-        closeDecoder();
-        streaming = false;
-        refreshPanel('This tablet couldn’t play the picture. Choose a smaller resolution in SideTab on your Mac.', false);
-        requestKeyframe();
-      },
-    });
-    created.configure({ codec: sps.codec, optimizeForLatency: true });
-    decoder = created;
-    decoderSignature = sps.signature;
+  // ---- Connection ----
+
+  function connect() {
+    const created = new WebSocket(url);
+    created.binaryType = 'arraybuffer';
+    socket = created;
+    created.onopen = () => {
+      postMessage({ kind: 'open' });
+      created.send(JSON.stringify(hello));
+    };
+    created.onmessage = handleMessage;
+    created.onclose = () => {
+      if (socket === created) socket = null;
+      closeDecoder();
+      announced = false;
+      postMessage({ kind: 'closed' });
+      setTimeout(connect, 1000);
+    };
   }
 
   function requestKeyframe() {
@@ -301,29 +211,33 @@
     }
   }
 
-  function handleStatus(text) {
-    if (text === 'off') {
+  function handleText(text) {
+    if (text.includes('=')) {
+      const split = text.indexOf('=');
+      postMessage({ kind: 'setting', key: text.slice(0, split), value: text.slice(split + 1) });
+    } else if (text === 'off') {
       macIsOn = false;
       closeDecoder();
-      streaming = false;
-      refreshPanel('SideTab is turned off on your Mac.', false);
+      announced = false;
+      postMessage({ kind: 'off' });
     } else if (text === 'on') {
       macIsOn = true;
-      if (!streaming) refreshPanel('Connecting to your Mac…', true);
+      postMessage({ kind: 'on' });
     }
   }
 
   // Each binary message: one flag byte (1 = keyframe) then H.264 in Annex B form.
   function handleMessage(event) {
-    if (typeof event.data === 'string') { handleStatus(event.data); return; }
+    if (typeof event.data === 'string') { handleText(event.data); return; }
     if (!macIsOn) return;
     const message = new Uint8Array(event.data);
     if (message.length < 2) return;
-    bytesReceived += message.length;
+
     const arrival = performance.now();
     if (lastArrival) stats.maxGapMs = Math.max(stats.maxGapMs, arrival - lastArrival);
     lastArrival = arrival;
     stats.received++;
+    stats.bytes += message.length;
 
     const isKeyframe = message[0] === 1;
     const frame = message.subarray(1);
@@ -351,40 +265,221 @@
         data: frame,
       }));
     } catch (error) {
-      console.error(error);
       closeDecoder();
       requestKeyframe();
     }
   }
 
-  // ---- Connection ---------------------------------------------------------
+  // ---- Decoding ----
 
-  function connect() {
-    const created = new WebSocket(videoURL);
-    created.binaryType = 'arraybuffer';
-    socket = created;
-
-    created.onopen = () => {
-      refreshPanel('Connecting to your Mac…', true);
-      const ratio = window.devicePixelRatio || 1;
-      created.send(JSON.stringify({
-        type: 'hello',
-        w: Math.round(Math.max(screen.width, screen.height) * ratio),
-        h: Math.round(Math.min(screen.width, screen.height) * ratio),
-        dpr: ratio,
-      }));
-    };
-    created.onmessage = handleMessage;
-    created.onclose = () => {
-      if (socket === created) socket = null;
-      closeDecoder();
-      streaming = false;
-      refreshPanel('Connect your tablet to your Mac with a USB-C cable.', true);
-      setTimeout(connect, 1000);
-    };
+  // Finds the SPS in a keyframe: it gives the codec string ("avc1.640033") and,
+  // compared as a whole, shows when the picture size changed.
+  function readSPS(bytes) {
+    const limit = Math.min(bytes.length - 7, 512);
+    for (let i = 0; i < limit; i++) {
+      if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 1 && (bytes[i + 3] & 0x1f) === 7) {
+        let end = i + 4;
+        while (end + 2 < bytes.length && !(bytes[end] === 0 && bytes[end + 1] === 0 && (bytes[end + 2] === 1 || bytes[end + 2] === 0))) end++;
+        const hex = value => value.toString(16).padStart(2, '0');
+        return {
+          codec: 'avc1.' + hex(bytes[i + 4]) + hex(bytes[i + 5]) + hex(bytes[i + 6]),
+          signature: Array.from(bytes.subarray(i + 4, end), hex).join(''),
+        };
+      }
+    }
+    return null;
   }
 
-  // ---- Full screen and staying awake --------------------------------------
+  function closeDecoder() {
+    if (pendingFrame) { pendingFrame.close(); pendingFrame = null; }
+    if (decoder && decoder.state !== 'closed') {
+      try { decoder.close(); } catch (error) { /* already gone */ }
+    }
+    decoder = null;
+    decoderSignature = null;
+    waitingForKeyframe = true;
+  }
+
+  function openDecoder(sps) {
+    closeDecoder();
+    const created = new VideoDecoder({
+      output: frame => {
+        if (created !== decoder) { frame.close(); return; }
+        stats.decoded++;
+        stats.decodeMs += performance.now() - frame.timestamp / 1000;
+        // Draw on the next screen refresh; a newer frame replaces an older one.
+        if (pendingFrame) { pendingFrame.close(); stats.skipped++; }
+        pendingFrame = frame;
+        if (!drawScheduled) { drawScheduled = true; nextFrame(draw); }
+      },
+      error: error => {
+        if (created !== decoder) return;
+        closeDecoder();
+        announced = false;
+        postMessage({ kind: 'stopped', text: 'This tablet couldn’t play the picture. Choose a smaller resolution in SideTab on your Mac.' });
+        requestKeyframe();
+      },
+    });
+    created.configure({ codec: sps.codec, optimizeForLatency: true });
+    decoder = created;
+    decoderSignature = sps.signature;
+  }
+
+  function draw() {
+    drawScheduled = false;
+    const frame = pendingFrame;
+    pendingFrame = null;
+    if (!frame) return;
+    const resized = canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight;
+    if (resized) {
+      canvas.width = frame.displayWidth;
+      canvas.height = frame.displayHeight;
+    }
+    context.drawImage(frame, 0, 0);
+    frame.close();
+    stats.drawn++;
+    if (!announced || resized) {
+      announced = true;
+      postMessage({ kind: 'frame', w: canvas.width, h: canvas.height });
+    }
+  }
+
+  // ---- Stats ----
+
+  function measureRefreshRate() {
+    let count = 0, first = 0;
+    const tick = now => {
+      if (!first) first = now;
+      if (++count < 60) nextFrame(tick);
+      else refreshRate = 1000 * (count - 1) / (now - first);
+    };
+    nextFrame(tick);
+  }
+
+  // Every 2 s, tell the Mac how playback is going (it goes into SideTab's log).
+  function reportStats() {
+    if (socket && socket.readyState === WebSocket.OPEN && stats.received > 0) {
+      socket.send(JSON.stringify({
+        type: 'stats',
+        recvFps: Math.round(stats.received / 2),
+        drawnFps: Math.round(stats.drawn / 2),
+        skipped: stats.skipped,
+        dropped: stats.dropped,
+        decodeMs: stats.decoded ? Math.round(stats.decodeMs / stats.decoded) : 0,
+        maxGapMs: Math.round(stats.maxGapMs),
+        queue: decoder ? decoder.decodeQueueSize : 0,
+        refresh: Math.round(refreshRate),
+      }));
+    }
+    if (showHud) {
+      const megabits = (stats.bytes * 8 / 2 / 1e6).toFixed(1);
+      postMessage({ kind: 'hud', text: `${Math.round(stats.drawn / 2)} fps · ${megabits} Mbit/s · ${canvas.width}×${canvas.height}` });
+    }
+    for (const key in stats) stats[key] = 0;
+  }
+</script>
+
+<script>
+(() => {
+  'use strict';
+
+  // Filled in by the Mac when it serves the page; see StreamServer.
+  const PAGE_VERSION = '__PAGE_VERSION__';
+
+  const canvas = document.getElementById('screen');
+  const panel = document.getElementById('panel');
+  const statusText = document.getElementById('status');
+  const spinner = document.getElementById('spinner');
+  const startButton = document.getElementById('start');
+  const hint = document.getElementById('hint');
+  const hud = document.getElementById('hud');
+
+  // The Mac serves this page on one port and the video on the next one up.
+  const videoURL = `ws://${location.hostname}:${Number(location.port || 80) + 1}/`;
+
+  let connected = false;      // video socket open
+  let streaming = false;      // a picture is on screen
+  let started = false;        // the person tapped "Use as Display"
+  let frameW = 0;             // picture size in pixels, for mapping touches
+  let frameH = 0;
+  let wakeLock = null;
+
+  function refreshPanel(message, busy) {
+    if (message !== undefined) statusText.textContent = message;
+    spinner.hidden = !busy || streaming;
+    startButton.hidden = !streaming || started;
+    hint.hidden = !streaming || started;
+    panel.classList.toggle('over-picture', streaming);
+    panel.classList.toggle('hidden', streaming && started);
+  }
+
+  if (!('VideoDecoder' in window) || !canvas.transferControlToOffscreen || !('Worker' in window)) {
+    refreshPanel(window.isSecureContext
+      ? 'This browser can’t play the picture. Open this page in Chrome.'
+      : 'Open this page as http://localhost through the USB cable.', false);
+    return;
+  }
+
+  // ---- Video, on a background thread ----
+
+  const workerSource = document.getElementById('video-worker').textContent;
+  const worker = new Worker(URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' })));
+  const offscreen = canvas.transferControlToOffscreen();
+  const ratio = window.devicePixelRatio || 1;
+  worker.postMessage({
+    kind: 'start',
+    canvas: offscreen,
+    url: videoURL,
+    hello: {
+      type: 'hello',
+      w: Math.round(Math.max(screen.width, screen.height) * ratio),
+      h: Math.round(Math.min(screen.width, screen.height) * ratio),
+      dpr: ratio,
+    },
+    stats: location.hash === '#stats',
+  }, [offscreen]);
+
+  worker.onmessage = ({ data: message }) => {
+    switch (message.kind) {
+      case 'open':
+        connected = true;
+        refreshPanel('Connecting to your Mac…', true);
+        break;
+      case 'closed':
+        connected = false;
+        streaming = false;
+        refreshPanel('Connect your tablet to your Mac with a USB-C cable.', true);
+        break;
+      case 'off':
+        streaming = false;
+        refreshPanel('SideTab is turned off on your Mac.', false);
+        break;
+      case 'on':
+        if (!streaming) refreshPanel('Connecting to your Mac…', true);
+        break;
+      case 'frame':
+        frameW = message.w;
+        frameH = message.h;
+        if (!streaming) {
+          streaming = true;
+          refreshPanel('Your Mac is ready.', false);
+        }
+        break;
+      case 'stopped':
+        streaming = false;
+        refreshPanel(message.text, false);
+        break;
+      case 'setting':
+        handleSetting(message.key, message.value);
+        break;
+      case 'hud':
+        hud.hidden = false;
+        hud.textContent = message.text;
+        break;
+    }
+  };
+
+  // ---- Full screen and staying awake ----
 
   async function keepAwake() {
     if (!('wakeLock' in navigator) || wakeLock) return;
@@ -415,27 +510,278 @@
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return;
     if (started) keepAwake();
-    waitingForKeyframe = true;
-    requestKeyframe();
+    worker.postMessage({ kind: 'keyframe' });
   });
 
   document.addEventListener('contextmenu', event => event.preventDefault());
 
-  // ---- Optional readout: add #stats to the address ------------------------
+  // ---- Touch and pen input ------------------------------------------------
+  //
+  // S Pen (and a mouse): works like a mouse. Hover moves the pointer, the tip
+  // clicks and drags, the side button (held) right-clicks.
+  // Fingers: one finger clicks, two fingers scroll (see below).
+  // Palm rejection: while the pen is near the screen, and for a moment after,
+  // fingers are ignored.
 
-  if (location.hash === '#stats') {
-    hud.hidden = false;
-    setInterval(() => {
-      const megabits = (bytesReceived * 8 / 1e6).toFixed(1);
-      const queue = decoder ? decoder.decodeQueueSize : 0;
-      hud.textContent = `${framesDrawn} fps · ${megabits} Mbit/s · ${canvas.width}×${canvas.height} · queue ${queue}`;
-      framesDrawn = 0;
-      bytesReceived = 0;
-    }, 1000);
+  canvas.style.touchAction = 'none';
+  let penNearUntil = 0;
+  const reported = new Set();
+
+  function videoPoint(event) {
+    if (!frameW || !frameH) return null;
+    const rect = canvas.getBoundingClientRect();
+    const scale = Math.min(rect.width / frameW, rect.height / frameH);
+    const w = frameW * scale;
+    const h = frameH * scale;
+    const left = rect.left + (rect.width - w) / 2;
+    const top = rect.top + (rect.height - h) / 2;
+    const clamp = value => Math.min(1, Math.max(0, value));
+    return { x: clamp((event.clientX - left) / w), y: clamp((event.clientY - top) / h), w, h };
+  }
+
+  function sendInput(e, fields) {
+    if (!streaming || !connected) return;
+    worker.postMessage({ kind: 'send', data: JSON.stringify(Object.assign({ type: 'input', e }, fields)) });
+  }
+
+  // Tell the Mac (once per kind) what kind of pointer the tablet reports, for the log.
+  function report(event) {
+    if (reported.has(event.pointerType) || !connected) return;
+    reported.add(event.pointerType);
+    worker.postMessage({ kind: 'send', data: JSON.stringify({ type: 'debug', pointer: event.pointerType, pressure: event.pressure, buttons: event.buttons }) });
+  }
+
+  // ---- Pen ----
+
+  let penDown = false;
+
+  function penIsRightButton(event) {
+    return event.button === 2 || event.button === 5 || (event.buttons & 2) === 2 || (event.buttons & 32) === 32;
+  }
+
+  function penEvent(kind, event, p) {
+    penNearUntil = performance.now() + 600;
+    if (touches.size) cancelFingers();
+    if (kind === 'down') {
+      penDown = true;
+      sendInput('down', { x: p.x, y: p.y, b: penIsRightButton(event) ? 1 : 0 });
+    } else if (kind === 'move') {
+      sendInput('move', { x: p.x, y: p.y });
+    } else {
+      if (penDown) sendInput('up', { x: p.x, y: p.y });
+      penDown = false;
+    }
+  }
+
+  // ---- Fingers ----
+  // One finger only clicks: tap = click, double tap = double-click,
+  // long press = right-click. Two fingers scroll, and a quick two-finger tap
+  // right-clicks.
+
+  const touches = new Map();  // pointerId -> { sx, sy, cx, cy, p }
+  let gesture = null;         // tap | hold | idle | two | scroll | done
+  let gestureStart = 0;
+  let holdTimer = 0;
+  let lastCentroid = null;
+  let startCentroid = null;
+  let travel = 0;             // how far the midpoint between the fingers has got
+  let velocity = { x: 0, y: 0, t: 0 };
+  let momentum = 0;
+
+  function centroid() {
+    let x = 0, y = 0;
+    for (const t of touches.values()) { x += t.cx; y += t.cy; }
+    return { x: x / touches.size, y: y / touches.size };
+  }
+
+  // Scrolling, with the first movement saying where it started so the Mac
+  // scrolls what's under the fingers.
+  let scrolling = false;
+  function scrollBy(dx, dy, p) {
+    if (!dx && !dy) return;
+    if (!scrolling) {
+      scrolling = true;
+      sendInput('scroll', { dx: dx / p.w, dy: dy / p.h, ph: 'begin', x: p.x, y: p.y });
+    } else {
+      sendInput('scroll', { dx: dx / p.w, dy: dy / p.h, ph: 'change' });
+    }
+  }
+  function endScroll() {
+    if (scrolling) sendInput('scroll', { dx: 0, dy: 0, ph: 'end' });
+    scrolling = false;
+  }
+
+  function stopMomentum() {
+    cancelAnimationFrame(momentum);
+    momentum = 0;
+  }
+
+  function trackVelocity(dx, dy) {
+    const now = performance.now();
+    const dt = Math.max(1, now - velocity.t);
+    velocity.x = 0.6 * (dx / dt) + 0.4 * velocity.x;   // pixels per millisecond
+    velocity.y = 0.6 * (dy / dt) + 0.4 * velocity.y;
+    velocity.t = now;
+  }
+
+  function startMomentum(p) {
+    if (performance.now() - velocity.t > 60) return;      // fingers had stopped
+    if (Math.hypot(velocity.x, velocity.y) < 0.35) return;
+    let vx = velocity.x, vy = velocity.y, last = performance.now();
+    const step = now => {
+      const dt = now - last;
+      last = now;
+      const decay = Math.pow(0.996, dt);                  // like iOS scrolling
+      vx *= decay;
+      vy *= decay;
+      if (Math.hypot(vx, vy) < 0.03) { momentum = 0; return; }
+      sendInput('scroll', { dx: vx * dt / p.w, dy: vy * dt / p.h, ph: 'mchange' });
+      momentum = requestAnimationFrame(step);
+    };
+    momentum = requestAnimationFrame(step);
+  }
+
+  function cancelFingers() {
+    clearTimeout(holdTimer);
+    endScroll();
+    touches.clear();
+    gesture = 'done';
+  }
+
+  function fingerDown(event, p) {
+    if (performance.now() < penNearUntil) return;         // palm rejection
+    stopMomentum();
+    touches.set(event.pointerId, { sx: event.clientX, sy: event.clientY, cx: event.clientX, cy: event.clientY, p });
+
+    if (touches.size === 1) {
+      sendInput('point', { x: p.x, y: p.y });             // pointer goes where you touch
+      gesture = 'tap';
+      gestureStart = performance.now();
+      clearTimeout(holdTimer);
+      holdTimer = setTimeout(() => {
+        if (gesture !== 'tap' || touches.size !== 1) return;
+        gesture = 'hold';                                 // right-click when lifted
+        if (navigator.vibrate) navigator.vibrate(12);
+      }, 450);
+    } else if (touches.size === 2 && (gesture === 'tap' || gesture === 'hold' || gesture === 'idle')) {
+      clearTimeout(holdTimer);
+      gesture = 'two';                                    // becomes a scroll once the fingers move
+      lastCentroid = centroid();
+      startCentroid = lastCentroid;
+      travel = 0;
+      velocity = { x: 0, y: 0, t: performance.now() };
+    }
+  }
+
+  function fingerMove(event, p) {
+    const t = touches.get(event.pointerId);
+    if (!t) return;
+    t.cx = event.clientX;
+    t.cy = event.clientY;
+    t.p = p;
+
+    if ((gesture === 'tap' || gesture === 'hold') && touches.size === 1) {
+      // One finger sliding is not a tap any more; it does nothing.
+      if (Math.hypot(t.cx - t.sx, t.cy - t.sy) > 12) {
+        clearTimeout(holdTimer);
+        gesture = 'idle';
+      }
+      return;
+    }
+    if (touches.size < 2) return;
+
+    const c = centroid();
+    const dx = c.x - lastCentroid.x;
+    const dy = c.y - lastCentroid.y;
+    lastCentroid = c;
+    // Net distance, so the midpoint wobbling as each finger updates in turn
+    // doesn't count as movement.
+    travel = Math.hypot(c.x - startCentroid.x, c.y - startCentroid.y);
+
+    if (gesture === 'two' && travel > 14) {
+      gesture = 'scroll';
+      // Catch up on the movement made before it counted as a scroll.
+      trackVelocity(c.x - startCentroid.x, c.y - startCentroid.y);
+      scrollBy(c.x - startCentroid.x, c.y - startCentroid.y, p);
+      return;
+    }
+
+    if (gesture === 'scroll') {
+      trackVelocity(dx, dy);
+      scrollBy(dx, dy, p);
+    }
+  }
+
+  function fingerUp(event, p) {
+    const t = touches.get(event.pointerId);
+    if (!t) return;
+    touches.delete(event.pointerId);
+    const cancelled = event.type === 'pointercancel';
+    const quick = performance.now() - gestureStart < 350;
+
+    if (gesture === 'tap' && touches.size === 0 && !cancelled) {
+      clearTimeout(holdTimer);
+      sendInput('down', { x: t.p.x, y: t.p.y, b: 0 });   // tap = click (twice = double-click)
+      sendInput('up', { x: t.p.x, y: t.p.y });
+      gesture = 'done';
+    } else if (gesture === 'hold' && touches.size === 0 && !cancelled) {
+      sendInput('right', { x: t.p.x, y: t.p.y });        // long press = right-click
+      gesture = 'done';
+    } else if (gesture === 'two' && !cancelled) {
+      if (travel < 12 && quick) sendInput('right', { x: t.p.x, y: t.p.y });   // two-finger tap
+      gesture = 'done';
+    } else if (gesture === 'scroll') {
+      endScroll();
+      if (!cancelled) startMomentum(p);
+      gesture = 'done';
+    }
+
+    if (touches.size === 0) {
+      clearTimeout(holdTimer);
+      gesture = null;
+    }
+  }
+
+  // ---- Dispatch ----
+
+  function isPen(event) {
+    return event.pointerType === 'pen' || event.pointerType === 'mouse';
+  }
+
+  canvas.addEventListener('pointerdown', event => {
+    event.preventDefault();
+    report(event);
+    const p = videoPoint(event);
+    if (!p) return;
+    try { canvas.setPointerCapture(event.pointerId); } catch (error) { /* already gone */ }
+    if (isPen(event)) penEvent('down', event, p); else fingerDown(event, p);
+  });
+
+  canvas.addEventListener('pointermove', event => {
+    const p = videoPoint(event);
+    if (!p) return;
+    if (isPen(event)) penEvent('move', event, p); else fingerMove(event, p);
+  });
+
+  function pointerEnd(event) {
+    const p = videoPoint(event);
+    if (!p) return;
+    if (isPen(event)) penEvent('up', event, p); else fingerUp(event, p);
+  }
+
+  canvas.addEventListener('pointerup', pointerEnd);
+  canvas.addEventListener('pointercancel', pointerEnd);
+  // Hovering pen leaving the screen: let fingers back in shortly after.
+  canvas.addEventListener('pointerleave', event => {
+    if (isPen(event)) penNearUntil = performance.now() + 400;
+  });
+
+  function handleSetting(key, value) {
+    // The Mac has a newer viewer page than this one: load it.
+    if (key === 'page' && value !== PAGE_VERSION && !PAGE_VERSION.startsWith('__')) location.reload();
   }
 
   refreshPanel('Connecting to your Mac…', true);
-  connect();
 })();
 </script>
 </body>
