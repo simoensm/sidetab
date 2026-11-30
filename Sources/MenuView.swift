@@ -40,6 +40,14 @@ struct MenuView: View {
                     }
                 }
             }
+            if model.frameRate == .oneTwenty && model.activeGeometry != nil && !model.usingTabletApp {
+                Text("120 fps needs the SideTab app on the tablet; the browser shows 60.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 2)
+            }
             SettingRow(title: "Quality") {
                 Picker("Quality", selection: $model.quality) {
                     ForEach(VideoQuality.allCases) { quality in

@@ -247,6 +247,8 @@ final class Session {
         // Android decoders hand a frame over only once the next one arrives.
         // A "nothing changed" frame (a few hundred bytes) sent right behind each
         // real one gets it on screen about one frame sooner.
+        // The Android app decodes in low-latency mode and doesn't need this.
+        guard server.hasBrowserViewers else { return }
         flushToken &+= 1
         let token = flushToken
         pipeline.asyncAfter(deadline: .now() + .milliseconds(2)) { [weak self] in

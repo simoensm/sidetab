@@ -33,6 +33,17 @@ if [ -f Resources/AppIcon.icns ]; then
   cp Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 fi
 
+# The tablet app, shipped inside SideTab.app so SideTab can install it on the
+# tablet. Optional: without Android Studio the tablet uses the browser instead.
+if bash Tools/build-android.sh 2>&1 | tee -a build.log; then
+  if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
+    cp android/app/build/outputs/apk/release/app-release.apk "$app/Contents/Resources/SideTab.apk"
+    echo "Included the tablet app."
+  fi
+else
+  echo "Couldn't build the tablet app (see build.log); the tablet will use the browser viewer."
+fi
+
 # Sign with a fixed local certificate so the screen recording permission
 # survives rebuilds. Falls back to an ad-hoc signature if that doesn't work.
 bash Tools/make-cert.sh || true

@@ -89,17 +89,61 @@ final class AndroidLink {
         }
     }
 
-    /// Opens the viewer page in the tablet's browser.
+    /// Opens SideTab on the tablet: the app if it's installed (full refresh rate),
+    /// otherwise the viewer page in the browser.
     func openViewer() {
         queue.async { [weak self] in
             guard let self, let adb = self.adb else { return }
+            if self.appInstalled {
+                let result = AndroidLink.run(adb, ["shell", "am", "start", "-n", "\(AndroidLink.appPackage)/.MainActivity"])
+                if result.status == 0 && !result.output.contains("Error") {
+                    Log.info("Opened the SideTab app on the tablet")
+                    return
+                }
+            }
             let result = AndroidLink.run(adb, [
                 "shell", "am", "start",
                 "-a", "android.intent.action.VIEW",
                 "-d", "http://localhost:\(self.port)"
             ])
-            Log.info(result.status == 0 ? "Opened the viewer on the tablet" : "Couldn't open the tablet's browser")
+            Log.info(result.status == 0 ? "Opened the viewer page in the tablet's browser" : "Couldn't open the tablet's browser")
         }
+    }
+
+    // MARK: Tablet app
+
+    static let appPackage = "com.simoens.sidetab"
+    private var appInstalled = false
+
+    /// Installs (or updates) the SideTab tablet app that ships inside SideTab.app,
+    /// so the tablet gets it just by being plugged in.
+    private func installAppIfNeeded(_ adb: String) {
+        let packages = AndroidLink.run(adb, ["shell", "pm", "list", "packages", AndroidLink.appPackage]).output
+        let installed = packages.contains("package:\(AndroidLink.appPackage)")
+        appInstalled = installed
+
+        guard let apk = Bundle.main.url(forResource: "SideTab", withExtension: "apk"),
+              let attributes = try? FileManager.default.attributesOfItem(atPath: apk.path)
+        else { return }
+        let size = (attributes[.size] as? NSNumber)?.intValue ?? 0
+        let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let fingerprint = "\(size)-\(Int(modified))"
+        let key = "installedApp-\(deviceSerial(adb))"
+        if installed && UserDefaults.standard.string(forKey: key) == fingerprint { return }
+
+        Log.info(installed ? "Updating the SideTab app on the tablet" : "Installing the SideTab app on the tablet")
+        let result = AndroidLink.run(adb, ["install", "-r", "-d", apk.path])
+        if result.status == 0 && result.output.contains("Success") {
+            UserDefaults.standard.set(fingerprint, forKey: key)
+            appInstalled = true
+            Log.info("SideTab app installed")
+        } else {
+            Log.info("Couldn't install the SideTab app: \(result.output.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+    }
+
+    private func deviceSerial(_ adb: String) -> String {
+        AndroidLink.run(adb, ["get-serialno"]).output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func poll() {
@@ -117,7 +161,7 @@ final class AndroidLink {
                 // A quick unplug and replug can slip between two polls and drop
                 // the port mapping, so make sure it is still there.
                 let mappings = AndroidLink.run(adb, ["reverse", "--list"])
-                if mappings.status == 0 && !mappings.output.contains("tcp:\(port + 1) tcp:\(port + 1)") {
+                if mappings.status == 0 && !mappings.output.contains("tcp:\(port + 2) tcp:\(port + 2)") {
                     _ = reversePorts(adb)
                 }
                 pollCount += 1
@@ -130,6 +174,7 @@ final class AndroidLink {
                 set(.noDevice)  // try again on the next poll
                 return
             }
+            installAppIfNeeded(adb)
             set(.ready(name: deviceName(adb)))
             lastChargeAttempt = .distantPast
             checkPower(adb)
@@ -219,11 +264,12 @@ final class AndroidLink {
     }
 
     private func reversePorts(_ adb: String) -> Bool {
-        let page = AndroidLink.run(adb, ["reverse", "tcp:\(port)", "tcp:\(port)"])
-        let video = AndroidLink.run(adb, ["reverse", "tcp:\(port + 1)", "tcp:\(port + 1)"])
-        if page.status != 0 || video.status != 0 {
-            Log.info("adb reverse failed: \(page.output) \(video.output)")
-            return false
+        for offset in 0...2 {   // page, browser video, app video
+            let result = AndroidLink.run(adb, ["reverse", "tcp:\(port + UInt16(offset))", "tcp:\(port + UInt16(offset))"])
+            if result.status != 0 {
+                Log.info("adb reverse failed: \(result.output)")
+                return false
+            }
         }
         return true
     }

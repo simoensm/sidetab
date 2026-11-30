@@ -6,7 +6,7 @@
 
 <p align="center">
   Use an Android tablet as a second display for your Mac, over a USB-C cable.<br>
-  Free, open source, and nothing to install on the tablet.
+  Free and open source. Up to 120 Hz with the SideTab tablet app, which SideTab installs for you.
 </p>
 
 ---
@@ -18,7 +18,7 @@ Apple's Sidecar only works with iPads, and Samsung's Second Screen only works wi
 - **A real extended display.** macOS sees it as a monitor, so it works with every app, Mission Control and Displays settings.
 - **Plug and play.** SideTab lives in the menu bar. Plug the tablet in and the display appears; unplug it and it goes away.
 - **Sharp.** Retina (2x) rendering, encoded with the Mac's hardware H.264 encoder.
-- **Smooth.** 60 fps (or 30 to save power), with frame pacing tuned for Android's hardware decoders.
+- **Native refresh rate.** The SideTab tablet app decodes straight to the screen at the tablet's full refresh rate (120 Hz on a Galaxy Tab S9). SideTab installs it on the tablet over the cable; without it, the tablet's browser is used, which is limited to 60 Hz.
 - **Your choice of size.** *Same as Mac* matches your Mac's screen so windows and text look the same on both; *Larger Text*, *Default* and *More Space* fit the tablet exactly.
 - **Touch and S Pen, like Sidecar.** The pen points and clicks (hover moves the pointer, the side button right-clicks); fingers tap to click and scroll with two fingers. Palm rejection ignores your hand while the pen is near the screen.
 - **Charges your tablet.** Galaxy tablets often power the Mac over USB-C instead of the other way round; SideTab switches the port so the tablet always takes power from the Mac and never drains its battery into it, and shows the battery in the menu.
@@ -30,6 +30,7 @@ Apple's Sidecar only works with iPads, and Samsung's Second Screen only works wi
 |---|---|
 | **Mac** | macOS 13 Ventura or later, Apple silicon or Intel |
 | **Tools** | Xcode or the Command Line Tools: `xcode-select --install` |
+| **Android Studio** | Optional, to build the 120 Hz tablet app. Without it the tablet uses its browser (60 Hz). |
 | **adb** | `brew install android-platform-tools` |
 | **Tablet** | Android with Chrome (or Samsung Internet), and [USB debugging](https://developer.android.com/studio/debug/dev-options) switched on |
 | **Cable** | A USB-C cable that carries data, not just power |
@@ -44,7 +45,7 @@ cd sidetab
 bash build.sh install
 ```
 
-This builds `SideTab.app`, copies it to Applications and opens it. Its icon appears in the menu bar.
+This builds `SideTab.app` (and, if Android Studio is installed, the tablet app inside it), copies it to Applications and opens it. Its icon appears in the menu bar. The first build of the tablet app downloads Android's build tools and takes a few minutes.
 
 The first time:
 
@@ -52,7 +53,7 @@ The first time:
 2. **Screen recording.** macOS asks to let SideTab record the screen (it needs this to send the display's picture to the tablet). Allow it in System Settings > Privacy & Security > Screen & System Audio Recording, then click **Relaunch** in SideTab's menu.
 3. **Accessibility** (for touch). macOS asks to let SideTab control the pointer. Allow it in System Settings > Privacy & Security > Accessibility.
 4. **USB debugging.** Plug in the tablet and tap **Allow** on the "Allow USB debugging?" prompt.
-5. **On the tablet** the viewer opens in the browser. Tap **Use as Display**.
+5. **On the tablet** SideTab installs and opens the SideTab app, which goes full screen by itself. (Without the app, the viewer opens in the browser: tap **Use as Display**.)
 
 Then place the new "SideTab" display in System Settings > Displays.
 
@@ -62,7 +63,7 @@ Click the icon in the menu bar:
 
 - **Switch** – on means "become a display whenever the tablet is plugged in".
 - **Resolution** – *Same as Mac*, *Larger Text*, *Default* or *More Space*.
-- **Video** – frame rate (30 / 60) and quality (Balanced / High / Maximum).
+- **Video** – frame rate (30 / 60 / 120) and quality (Balanced / High / Maximum). 120 fps needs the tablet app; the browser viewer is capped at 60.
 - **Touch Input** – use the touchscreen and S Pen to control the Mac (on by default).
   - **Fingers**: tap to click, double-tap to double-click, long press or two-finger tap to right-click, two fingers to scroll (with momentum). Sliding one finger does nothing.
   - **S Pen**: hover moves the pointer, tap clicks, press and move drags, hold the side button and tap to right-click.
@@ -98,7 +99,7 @@ CGVirtualDisplay → ScreenCaptureKit → VideoToolbox (H.264) → WebSocket →
 2. ScreenCaptureKit captures it and VideoToolbox encodes it in hardware with low-latency settings.
 3. A small server on the Mac's loopback interface serves the viewer page and streams frames over a WebSocket.
 4. `adb reverse` makes those ports reachable from the tablet as `localhost`, through the cable.
-5. The tablet's browser decodes the video in hardware (WebCodecs) and draws it in step with the screen.
+5. The SideTab tablet app (`android/`) decodes the video with Android's low-latency hardware decoder straight onto a surface locked to the screen's full refresh rate. Without the app, the tablet's browser decodes it (WebCodecs) on a background thread.
 
 | File | Role |
 |---|---|
@@ -110,7 +111,8 @@ CGVirtualDisplay → ScreenCaptureKit → VideoToolbox (H.264) → WebSocket →
 | `Sources/ScreenCapturer.swift`, `H264Encoder.swift` | Capture and hardware encoding |
 | `Sources/StreamServer.swift`, `AndroidLink.swift` | Viewer page, video socket, USB link and charging |
 | `Sources/InputInjector.swift` | Touch and pen input as mouse events |
-| `web/index.html` | The viewer that runs on the tablet |
+| `android/` | The tablet app (Java, no libraries): decoding, touch and S Pen |
+| `web/index.html` | The browser viewer, used when the tablet app isn't installed |
 | `Tools/` | App icon and signing helpers |
 
 ## Limitations
@@ -123,7 +125,6 @@ CGVirtualDisplay → ScreenCaptureKit → VideoToolbox (H.264) → WebSocket →
 ## Roadmap
 
 - Pen pressure
-- A native Android app for lower latency and auto-start on plug-in
 - Prebuilt, notarized releases
 
 Contributions and bug reports are welcome. Please include `~/Library/Logs/SideTab.log` with any issue.

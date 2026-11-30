@@ -119,10 +119,10 @@ enum VideoQuality: String, CaseIterable, Identifiable {
     }
 }
 
-/// The tablet's browser redraws at 60 Hz at most, so higher rates only add load
-/// (120 fps made the tablet's decoder fall behind and freeze).
+/// 120 fps reaches the tablet only through the SideTab Android app: the browser
+/// redraws at 60 Hz at most, so for a browser viewer SideTab caps it at 60.
 enum FrameRate: Int, CaseIterable, Identifiable {
-    case thirty = 30, sixty = 60
+    case thirty = 30, sixty = 60, oneTwenty = 120
 
     var id: Int { rawValue }
     var title: String { "\(rawValue)" }

@@ -106,7 +106,7 @@ final class AppModel: ObservableObject {
         resolution = ResolutionChoice(rawValue: AppModel.defaults.string(forKey: "resolution") ?? "") ?? .sameAsMac
         touchInput = AppModel.defaults.object(forKey: "touchInput") as? Bool ?? true
         syncBrightness = AppModel.defaults.bool(forKey: "syncBrightness")
-        frameRate = FrameRate(rawValue: AppModel.defaults.integer(forKey: "frameRate")) ?? .sixty
+        frameRate = FrameRate(rawValue: AppModel.defaults.integer(forKey: "frameRate")) ?? .oneTwenty
         quality = VideoQuality(rawValue: AppModel.defaults.string(forKey: "quality") ?? "") ?? .high
         let width = AppModel.defaults.double(forKey: "tabletWidth")
         let height = AppModel.defaults.double(forKey: "tabletHeight")
@@ -332,6 +332,13 @@ final class AppModel: ObservableObject {
 
     // MARK: Running the display
 
+    /// The browser viewer can't show more than 60 fps; only the app gets 120.
+    private var effectiveFrameRate: Int {
+        server.hasNativeViewers ? frameRate.rawValue : min(frameRate.rawValue, 60)
+    }
+
+    var usingTabletApp: Bool { server.hasNativeViewers }
+
     private var wantsDisplay: Bool {
         isEnabled && problem == nil && (tablet.isReady || viewerCount > 0)
             && (holdUntil.map { Date() >= $0 } ?? true)
@@ -347,7 +354,7 @@ final class AppModel: ObservableObject {
             pendingStop = nil
             let desired = resolution.geometry(tabletPixels: tabletPixels, mac: macGeometry)
             if let session {
-                if session.geometry != desired || session.fps != frameRate.rawValue || session.quality != quality {
+                if session.geometry != desired || session.fps != effectiveFrameRate || session.quality != quality {
                     stopSession()  // starts again at the new size once it is gone
                 }
             } else {
@@ -383,8 +390,8 @@ final class AppModel: ObservableObject {
             _ = CGRequestScreenCaptureAccess()
         }
         Log.info("Adding display: \(geometry.label) points at \(geometry.scale)x, "
-            + "\(frameRate.rawValue) fps, \(quality.title) quality")
-        let session = Session(geometry: geometry, fps: frameRate.rawValue, quality: quality, server: server)
+            + "\(effectiveFrameRate) fps, \(quality.title) quality")
+        let session = Session(geometry: geometry, fps: effectiveFrameRate, quality: quality, server: server)
         self.session = session
         transitioning = true
         session.start(

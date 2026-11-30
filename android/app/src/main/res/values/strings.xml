@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SideTab</string>
+    <string name="connecting">Connecting to your Mac…</string>
+    <string name="waiting_for_mac">Connect your tablet to your Mac with a USB-C cable and open SideTab on the Mac.</string>
+    <string name="mac_off">SideTab is turned off on your Mac.</string>
+    <string name="cannot_play">This tablet couldn’t play the picture. Choose a smaller resolution in SideTab on your Mac.</string>
+</resources>
